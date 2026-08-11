@@ -1,0 +1,78 @@
+# ─── Dependencies ────────────────────────────────────────────────────────────
+node_modules/
+.pnp
+.pnp.js
+.yarn/
+
+# ─── Build output ────────────────────────────────────────────────────────────
+dist/
+build/
+out/
+.next/
+*.tsbuildinfo
+
+# ─── Secrets / environment ───────────────────────────────────────────────────
+# VAULT_KEY, DATABASE_URL, ORDER_API_KEY all live here.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# ─── Captured account sessions & calibration artifacts ───────────────────────
+# .calibration/swiggy-auth.json is a live logged-in Swiggy session — anyone
+# with it can place orders on the account. Never commit this directory.
+.calibration/
+*-auth.json
+storage-state.json
+
+# ─── Runtime data ────────────────────────────────────────────────────────────
+# .data/orders.jsonl is the order log (addresses, phone numbers, payments).
+.data/
+*.jsonl
+
+# ─── Playwright ──────────────────────────────────────────────────────────────
+test-results/
+playwright-report/
+playwright/.cache/
+blob-report/
+
+# ─── Prisma ──────────────────────────────────────────────────────────────────
+prisma/generated/
+prisma/*.db
+prisma/*.db-journal
+
+# ─── Android / Appium / emulator ─────────────────────────────────────────────
+*.apk
+*.apkm
+*.xapk
+*.apks
+*.aab
+screen-*.xml
+screen-*.png
+rehearsal-*.png
+
+# ─── Logs ────────────────────────────────────────────────────────────────────
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# ─── Caches & coverage ───────────────────────────────────────────────────────
+.cache/
+.npm/
+.eslintcache
+coverage/
+*.tmp
+
+# ─── Editors / IDE ───────────────────────────────────────────────────────────
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# ─── OS ──────────────────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db

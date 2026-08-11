@@ -1,0 +1,82 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id        String   @id @default(cuid())
+  email     String   @unique
+  phone     String?
+  createdAt DateTime @default(now())
+
+  links  PlatformLink[]
+  orders Order[]
+}
+
+/// One per (user, platform). Holds the vaulted Playwright storageState —
+/// cookies + localStorage — that stands in for the user's login.
+model PlatformLink {
+  id       String @id @default(cuid())
+  userId   String
+  platform String // 'swiggy' | 'zomato'
+
+  /// AES-256-GCM sealed storageState JSON. Never readable from a DB dump alone.
+  sessionBlob Bytes
+
+  /// Set when the platform starts rejecting the session. Blocks new orders
+  /// and drives the "re-link your account" prompt in the dashboard.
+  expiredAt   DateTime?
+  lastOkAt    DateTime  @default(now())
+  linkedAt    DateTime  @default(now())
+
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  orders Order[]
+
+  @@unique([userId, platform])
+}
+
+model Order {
+  id     String @id @default(cuid())
+  userId String
+  linkId String
+
+  /// OrderRequest as submitted, frozen at queue time.
+  request Json
+
+  state    String   @default("queued")
+  /// Populated once buildCart succeeds, before any money moves.
+  cart     Json?
+  /// Set only after the platform confirms. Presence == money spent.
+  platformOrderId String?
+  totalPaise      Int?
+  failureReason   String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user  User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  link  PlatformLink @relation(fields: [linkId], references: [id], onDelete: Cascade)
+  events OrderEvent[]
+
+  @@index([userId, createdAt])
+}
+
+/// Append-only audit trail. Written before the side effect that causes the
+/// transition, so a crashed worker can always tell whether an order may
+/// have reached the platform.
+model OrderEvent {
+  id      String   @id @default(cuid())
+  orderId String
+  from    String?
+  to      String
+  detail  Json?
+  at      DateTime @default(now())
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([orderId, at])
+}
