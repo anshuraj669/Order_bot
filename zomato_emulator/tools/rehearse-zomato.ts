@@ -6,8 +6,10 @@
  *   npm run rehearse -- "Domino's Pizza" "Garlic Breadsticks" "Kankarbagh, Patna"
  *
  * It walks every step the real order takes — address, nearby restaurants,
- * menu, add to cart, the bill, and on to the checkout screen — then STOPS,
- * empties the cart and verifies it is empty. The place-order button is never
+ * menu, add to cart, the bill, on to the checkout screen and into the payment
+ * methods list (which it only READS, to report whether Zomato Money is offered
+ * and covers the bill) — then STOPS, empties the cart and verifies it is empty.
+ * No payment method is selected and the pay button is never located, let alone
  * tapped; this file contains no code that could tap it.
  *
  * Screenshots of each step land in `.calibration/rehearsal-*.png` so the flow
@@ -119,9 +121,56 @@ try {
     console.log(`     ${JSON.stringify(v).padEnd(48)} #${n.id}`);
   }
 
+  // ── 6b. What can this account actually pay with? ─────────────────────────
+  // Opens the payment-methods list and READS it: is Zomato Money offered, and
+  // does it hold enough for this bill? Selecting a method is not done here and
+  // the pay button is never located, let alone tapped.
+  rule('6b. Payment methods (reading only — nothing is selected or paid)');
+  try {
+    await adapter.openPaymentScreen(s);
+    const wallet = await adapter.findWalletRow(s);
+    if (!wallet) {
+      console.log('   Zomato Money: NOT offered on this screen');
+      console.log('   → this account can only order with "payment": "cod"');
+    } else {
+      const bal = wallet.balancePaise;
+      console.log(`   Zomato Money: "${wallet.label}"`);
+      console.log(`   balance:      ${bal === null ? '(unreadable)' : rupees(bal)}`);
+      console.log(`   this bill:    ${rupees(totalPaise)}`);
+      console.log(
+        bal === null
+          ? '   → the balance could not be read, so a wallet order would be refused'
+          : bal >= totalPaise
+            ? '   → enough to cover it: "payment": "zomato_money" would work'
+            : `   → short by ${rupees(totalPaise - bal)}; top up or use "cod"`,
+      );
+    }
+  } catch (err) {
+    console.log(`   could not open the payment methods: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  // Screenshot and dump WHATEVER is on screen, success or failure. On failure
+  // this is the whole point of the step: the selectors past the cart footer are
+  // uncalibrated, so the screen that did appear is the evidence needed to fix
+  // them — and a step that fails silently teaches nothing.
+  console.log(`   now on: ${await s.currentActivity()}`);
+  console.log(`   [${await shot(s, 'payment-methods')}]`);
+  const pay = parseHierarchy(await s.source(), ZOMATO_PACKAGE);
+  const shown = new Set<string>();
+  console.log('\n   what this screen offers:');
+  for (const n of walk(pay)) {
+    const v = (n.text || n.desc).trim();
+    if (!v || v.length > 60 || shown.has(v)) continue;
+    if (!/pay|upi|card|wallet|money|credit|bank|balance|₹|cash|select|add/i.test(v)) continue;
+    shown.add(v);
+    console.log(`     ${JSON.stringify(v).padEnd(48)} #${n.id}`);
+  }
+
   // ── 7. Undo everything ───────────────────────────────────────────────────
   rule('7. Backing out and removing the item');
-  for (let i = 0; i < 5; i++) {
+  // One extra press over what the checkout stop needed: the payment-methods
+  // list is a screen deeper than where step 6 stopped.
+  for (let i = 0; i < 7; i++) {
     if (/MenuResCart/i.test(await s.currentActivity())) break;
     await s.back().catch(() => {});
     await sleep(3000);

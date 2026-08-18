@@ -14,6 +14,7 @@
     "calibrate": "tsx tools/calibrate-zomato.ts",
     "quote": "tsx tools/quote-zomato.ts",
     "rehearse": "tsx tools/rehearse-zomato.ts",
+    "selftest": "tsx tools/selftest-zomato.ts",
     "api": "tsx watch src/api.ts",
     "build": "tsc -p tsconfig.json"
   },

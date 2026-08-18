@@ -32,8 +32,11 @@ import {
   dietConflict,
   ItemUnresolvableError,
   MIN_CONFIDENCE,
+  parseAmountPaise,
   parsePaise,
+  PaymentUnavailableError,
   RecipientUnsupportedError,
+  rupees,
   score,
   SessionExpiredError,
   type CartSummary,
@@ -107,6 +110,15 @@ const SEL = {
   menuSearchEntry: `new UiSelector().resourceId("${ZOMATO_PACKAGE}:id/subtitle1").text("Search")`,
   customiseConfirm: 'new UiSelector().descriptionMatches("(?i)add item.*")',
   upsellSheet: 'new UiSelector().descriptionContains("You will love pairing")',
+  /**
+   * The Zomato Gold subscription sheet, which slides up OVER the cart the
+   * moment it opens (2026-08-18). It is not the dish-pairing upsell above:
+   * this one sells a ₹1-for-3-months membership that then renews at full
+   * price, and it owns the screen until dismissed — which is why the cart
+   * "would not open" while the cart was in fact rendered underneath it.
+   */
+  goldSheet:
+    'new UiSelector().textMatches("(?i).*(zomato gold|get gold for|add gold to cart|gold membership).*")',
 
   // --- Cart bar: CALIBRATED. title="N items added", right_title="Continue" ---
   cartBarAction: ID('right_title'),
@@ -142,6 +154,35 @@ const SEL = {
   codSubtitle: ID('button_section1_text_2'),
   payNowButton: ID('button_section2_text_1'),
 
+  // --- Zomato Money (the prepaid in-app wallet) — UNCALIBRATED ---
+  // The wallet appears in two different places depending on the build, and the
+  // code handles both:
+  //   • as a row on the payment screen reached from "Pay now", alongside UPI
+  //     and cards, showing its balance; and/or
+  //   • as a toggle on the cart itself ("Use Zomato Money ₹120"), which applies
+  //     the balance as credit against the bill.
+  // Neither carries a stable resource-id in 19.7.6.1, so both are matched on
+  // the wallet's NAME and then read from the surrounding card, the same way the
+  // address screens are handled. Run `npm run calibrate` on the payment screen
+  // to replace these with ids if a build ever exposes them.
+  paymentScreenTitle:
+    'new UiSelector().textMatches("(?i).*(payment (option|method)s?|choose .*payment|select .*payment|pay using).*")',
+  zomatoMoneyRow: 'new UiSelector().textMatches("(?i).*zomato (money|credits?).*")',
+  /**
+   * Rows only a payment-method list has. Deliberately NOT a bare "UPI": the
+   * cart's cash button is subtitled "Cash or UPI", so that would identify the
+   * cart itself as the payment screen.
+   */
+  paymentMethodList:
+    'new UiSelector().textMatches("(?i).*(add new upi|net ?banking|credit/debit|debit/credit|saved cards|pay by any upi|more payment).*")',
+  /**
+   * Shown on the wallet row when the balance will not cover the bill. Matched
+   * only WITHIN the wallet's own card (see selectWallet) and deliberately does
+   * not include "add money" — that link is beside the wallet whatever the
+   * balance is.
+   */
+  walletShortfall: 'new UiSelector().textMatches("(?i).*(insufficient|low balance|not enough).*")',
+
   // --- NOT VERIFIED: only appears after an order is actually placed ---
   orderConfirmed: 'new UiSelector().textMatches("(?i)order placed|order confirmed|thank you|on its way")',
 } as const;
@@ -151,6 +192,53 @@ const UIA = '-android uiautomator' as const;
 /** A node's on-screen box, used as its identity across two page reads. */
 const boundsKey = (n: UiNode) =>
   n.bounds ? `${n.bounds.x},${n.bounds.y},${n.bounds.x2},${n.bounds.y2}` : '';
+
+/**
+ * The wallet's name as the app writes it. Zomato has called the same balance
+ * "Zomato Money" and "Zomato Credits" across builds, so both count.
+ */
+const WALLET_NAME = /zomato\s*(money|credits?)/i;
+
+/**
+ * The Zomato Gold membership upsell, in every wording seen on the sheet and on
+ * the cart row it also plants ("Get Gold for 3 months at ₹1 … ADD").
+ *
+ * Its accept button reads **"Add Gold to cart"** — close enough to a dish's own
+ * add control that any text-driven search for one can hit it, and accepting
+ * buys a subscription that auto-renews at full price. Nothing in this adapter
+ * may tap a control whose own text matches this, and the sheet is dismissed by
+ * its close affordance, never by its button. The sibling Swiggy adapter carries
+ * the same guard for the same reason (its trap is worded "Add to cart").
+ */
+const SUBSCRIPTION_TRAP =
+  /zomato gold|get gold for|add gold to cart|gold membership|gold for \d+ months/i;
+
+/**
+ * The Gold SHEET specifically — as opposed to the Gold row that lives
+ * permanently inside the cart ("Get Gold for 3 months at ₹1 … ADD").
+ *
+ * This distinction is the whole fix. Keying dismissal off the broad trap above
+ * matched that cart row, so the guard fired on the cart itself and pressed BACK
+ * out of the screen it had just opened — three times in a row, ending in
+ * "Could not open the Zomato cart" while the cart was sitting there with a
+ * readable ₹194.97 bill (2026-08-18).
+ *
+ * "Add Gold to cart" is the sheet's own CTA and appears nowhere else; the cart
+ * row's button is just "ADD".
+ */
+const GOLD_SHEET = /add gold to cart|free delivery at all restaurants/i;
+
+/** A checkbox, switch or radio — the controls that carry a `checked` state. */
+const isToggle = (n: UiNode) => /CheckBox|Switch|RadioButton|ToggleButton|CompoundButton/i.test(n.cls);
+
+/**
+ * Is this payment row the selected one? Either its toggle is checked, or the
+ * row itself is marked selected — builds differ in which they use, and a row
+ * that shows neither is treated as NOT selected, because assuming otherwise
+ * would let the pay button charge some other method.
+ */
+const walletSelected = (card: UiNode) =>
+  walk(card).some((n) => (isToggle(n) && n.checked) || n.selected || n.checked);
 
 /**
  * Does `text` (already lower-cased) name the recipient? The phone is the
@@ -174,6 +262,15 @@ export class ZomatoAdapter {
    * serialises on a device lock), so a single field is enough.
    */
   private recipientOnAddress: string | null = null;
+
+  /**
+   * The component of the requested location that Zomato's geocoder actually
+   * matched — see pickLocationSuggestion. `assertDeliveringTo` verifies against
+   * this rather than against the first component, because demanding a
+   * component the geocoder never accepted would refuse an order that is
+   * delivering exactly where it was asked to.
+   */
+  private matchedArea: string | null = null;
 
   /**
    * Step tracing. UI automation fails in ways a stack trace cannot explain —
@@ -285,17 +382,54 @@ export class ZomatoAdapter {
    * Only rows below it are real suggestions.
    */
   private async pickLocationSuggestion(s: AppiumSession, location: string): Promise<string> {
-    const wanted = location.split(',')[0]!.trim().toLowerCase();
     const rows = walk(await this.tree(s)).filter((n) => {
       const v = (n.text || n.desc).trim().toLowerCase();
       if (!v || v.length > 60) return false;
       if (!n.bounds || n.bounds.y < 650) return false;
-      if (/search for|use current|add address|nearby locations|select a location/.test(v)) return false;
-      return v.startsWith(wanted) || v.includes(wanted);
+      return !/search for|use current|add address|nearby locations|select a location/.test(v);
     });
 
-    const pick = rows[0];
-    if (!pick?.bounds) throw new Error(`Zomato found no location matching "${location}"`);
+    // EVERY component of the address is tried, most specific first, because the
+    // geocoder does not know all of them. Swiggy's returned nothing for "R.K
+    // Colony" while offering "Bazar Samiti Road" on screen (2026-08-18), and
+    // matching only `split(',')[0]` failed the run on a location the app was
+    // displaying. Zomato's picker behaves the same way.
+    //
+    // The LAST component is skipped when there are others: it is the city, and
+    // a suggestion matching only "Patna" would put the pin anywhere in it.
+    const parts = location
+      .split(',')
+      .map((p) => p.trim())
+      .filter(Boolean);
+    const candidates = parts.length > 1 ? parts.slice(0, -1) : parts;
+
+    let pick: UiNode | undefined;
+    let matched: string | undefined;
+    for (const part of candidates) {
+      const wanted = part.toLowerCase();
+      pick = rows.find((n) => {
+        const v = (n.text || n.desc).trim().toLowerCase();
+        return v.startsWith(wanted) || v.includes(wanted);
+      });
+      if (pick?.bounds) {
+        matched = part;
+        break;
+      }
+    }
+    if (!pick?.bounds || !matched) {
+      const offered = rows
+        .map((n) => (n.text || n.desc).trim())
+        .filter((v) => v.length > 3)
+        .slice(0, 6);
+      throw new Error(
+        `Zomato found no location matching "${location}" — none of ${JSON.stringify(candidates)} ` +
+          `appeared in its suggestions. On screen it offered: ${JSON.stringify(offered)}`,
+      );
+    }
+    this.matchedArea = matched;
+    if (matched !== candidates[0]) {
+      this.trace(`"${candidates[0]}" is unknown to Zomato; matched on "${matched}" instead`);
+    }
     const chosen = (pick.text || pick.desc).trim();
     this.trace(`location suggestion: "${chosen}"`);
     await s.tap((pick.bounds.x + pick.bounds.x2) / 2, (pick.bounds.y + pick.bounds.y2) / 2);
@@ -342,6 +476,40 @@ export class ZomatoAdapter {
 
     // The IME covers the Save button at the bottom of the sheet.
     await this.defocus(s);
+
+    // LAST look at the fields before committing them.
+    //
+    // Each write is verified at type time, but everything that happens after —
+    // defocusing, tapping a label chip, expanding the receiver row, scrolling
+    // for it — is a gesture that can land somewhere unintended, and a swipe
+    // that reaches the keyboard is glide-typed straight into whichever field
+    // still has focus. On the sibling Swiggy adapter exactly that turned a
+    // saved address into "Ground Floor, Manimala Bhawan to TT to TT to", and
+    // only a re-read at this point caught it (2026-08-18). Without this the
+    // corruption is written to the account and delivered to.
+    for (const [pattern, wanted] of [
+      [/address details/i, details],
+      ...(recipient
+        ? ([
+            [/receiver.?s.? name/i, recipient.name],
+            [/receiver.?s.? phone/i, recipient.phone],
+          ] as const)
+        : []),
+    ] as ReadonlyArray<readonly [RegExp, string]>) {
+      const field = await this.labelledField(s, pattern);
+      if (!field) continue; // scrolled out of view; the read-back at type time stands
+      const got = (field.text ?? '').trim();
+      const ok = /^\d+$/.test(wanted)
+        ? got.replace(/\D/g, '').endsWith(wanted)
+        : got.toLowerCase() === wanted.toLowerCase();
+      if (!ok) {
+        throw new RecipientUnsupportedError(
+          `the address sheet now reads "${got}" where "${wanted}" was typed — something was entered ` +
+            'into it after the fact, so the address is not safe to save',
+        );
+      }
+    }
+
     const save = walk(await this.tree(s)).find((n) => (n.text || n.desc).trim() === 'Save address' && !!n.bounds);
     if (!save?.bounds) throw new Error('Could not find the "Save address" button');
     this.trace(`saving address "${details}" as ${label}`);
@@ -401,8 +569,10 @@ export class ZomatoAdapter {
       );
       if (header?.bounds) break;
       if (await labelled()) return true;
-      await s.scrollDown();
-      await sleep(1600);
+      // NOT s.scrollDown(): the comment above says the keyboard is expected to
+      // be up here, which is exactly when that swipe gets glide-typed into the
+      // address field instead of scrolling. See scrollSheet().
+      await this.scrollSheet(s);
     }
     if (!header?.bounds) return false;
 
@@ -506,6 +676,34 @@ export class ZomatoAdapter {
       await s.tap((anchor.bounds.x + anchor.bounds.x2) / 2, (anchor.bounds.y + anchor.bounds.y2) / 2);
       await sleep(2000);
     }
+  }
+
+  /**
+   * Scroll the address sheet WITHOUT letting the gesture reach the keyboard.
+   *
+   * `s.scrollDown()` starts its swipe at 75% of screen height, which is inside
+   * the IME whenever the IME is up — and on this sheet it routinely is, because
+   * everything below "Address details" only comes into view after typing into
+   * it. Gboard reads a swipe across itself as GLIDE TYPING: it inserts words
+   * into the focused field and the form underneath does not move at all, so the
+   * scroll fails AND the address is corrupted. Measured on the sibling Swiggy
+   * adapter, where the identical loop turned "Ground Floor, Manimala Bhawan"
+   * into "Ground Floor, Manimala Bhawan to TT to TT to" (2026-08-18).
+   *
+   * `defocus()` is used to drop the IME rather than `hideKeyboard()`, which
+   * UiAutomator2 implements as a BACK press and which tears this sheet down.
+   */
+  private async scrollSheet(s: AppiumSession): Promise<void> {
+    await this.defocus(s);
+    if (await s.keyboardShown()) {
+      throw new RecipientUnsupportedError(
+        'the keyboard will not close on the Zomato address sheet — refusing to scroll, because the ' +
+          'swipe would be glide-typed into the address field',
+      );
+    }
+    const { width, height } = await s.windowSize();
+    await s.swipe(width / 2, height * 0.55, width / 2, height * 0.2, 500);
+    await sleep(1600);
   }
 
   /**
@@ -900,6 +1098,29 @@ export class ZomatoAdapter {
     const items: ResolvedItem[] = [];
     for (const want of req.items) items.push(await this.addItem(s, want.query, want.quantity));
 
+    // What the CART says it holds, against what was asked for.
+    //
+    // Everything above trusts the menu cards; this is the first look at the
+    // cart's own count, and it is the only thing that can catch a dish nobody
+    // ordered. `subtotalPaise` below is computed from this bot's own claims,
+    // so without this an extra item is invisible until it shows up on the bill
+    // — and the budget cap would happily pay for it.
+    //
+    // Whether "N items added" counts units or distinct dishes is NOT
+    // calibrated, so both readings are accepted and only a figure that is
+    // neither is refused. That still catches a stray item under either
+    // meaning, without failing every multi-quantity order on a guess.
+    const units = items.reduce((sum, i) => sum + i.quantity, 0);
+    const inCart = await this.cartBarCount(s);
+    if (inCart !== null && inCart !== units && inCart !== items.length) {
+      throw new Error(
+        `the cart says "${inCart} items added" but this order is ${units} item(s) across ` +
+          `${items.length} dish(es) — something is in the cart that was not ordered. Clear it in the ` +
+          'app and retry',
+      );
+    }
+    this.trace(`cart bar count: ${inCart ?? '(unreadable)'} (ordered ${units} across ${items.length})`);
+
     await this.openCart(s);
     const totalPaise = await this.readTotalPaise(s);
     const subtotalPaise = items.reduce((sum, i) => sum + i.pricePaise * i.quantity, 0);
@@ -1126,6 +1347,32 @@ export class ZomatoAdapter {
     return null;
   }
 
+  /**
+   * The pay-on-delivery control together with the label it actually shows.
+   *
+   * The label is read three ways because the element endpoint cannot be
+   * trusted here: on a footer that is plainly rendering "Pay on delivery",
+   * Appium's `/element/{id}/text` came back EMPTY (observed 2026-08-15), while
+   * the page source carried the string perfectly well. Since the caller
+   * refuses to tap a button it cannot identify, a false empty would block
+   * every cash order — and papering over it with a default would defeat the
+   * check instead.
+   */
+  private async codControl(s: AppiumSession): Promise<{ el: string; label: string } | null> {
+    const el = await this.findCod(s);
+    if (!el) return null;
+    let label = ((await s.text(el).catch(() => '')) ?? '').trim();
+    if (!label) label = ((await s.attr(el, 'content-desc').catch(() => '')) ?? '').trim();
+    if (!label) {
+      const node = walk(await this.tree(s)).find(
+        (n) => n.id === 'button_section1_text_1' && !!(n.text || n.desc).trim(),
+      );
+      label = ((node?.text || node?.desc) ?? '').trim();
+      if (label) this.trace(`COD label recovered from the page source: "${label}"`);
+    }
+    return { el, label };
+  }
+
   /** The cart's "Delivery at X" row, which sits below the fold. */
   private async findDeliveryRow(s: AppiumSession): Promise<UiNode | undefined> {
     for (let i = 0; i < 8; i++) {
@@ -1141,9 +1388,24 @@ export class ZomatoAdapter {
 
   /** Does checkout visibly show the requested location? */
   private async deliveringTo(s: AppiumSession, addr: DeliveryAddress): Promise<boolean> {
-    const wanted = addr.location.split(',')[0]!.trim().toLowerCase();
+    // Verified against the component the geocoder ACCEPTED, and on TOKENS
+    // rather than as a substring. Both halves matter: the app rewrites what it
+    // was given (picking "Bazar Samiti Road" yields "…, Bazar Samiti, Rampur,
+    // Patna, …"), so a verbatim `includes` refuses an address that is exactly
+    // right — and this check is a hard stop, so a false negative kills good
+    // orders. A trailing road-type word is dropped for the same reason; every
+    // other token must still appear, so a different locality cannot pass.
+    const wanted = (this.matchedArea ?? addr.location.split(',')[0]!).trim().toLowerCase();
     if (!wanted) return true;
-    return walk(await this.tree(s)).some((n) => (n.text || n.desc).toLowerCase().includes(wanted));
+    const tokens = wanted
+      .split(/[^a-z0-9]+/)
+      .filter(Boolean)
+      .filter((t, i, all) => !(i === all.length - 1 && /^(road|rd|street|st|marg|lane|path)$/.test(t)));
+    if (!tokens.length) return true;
+    return walk(await this.tree(s)).some((n) => {
+      const line = (n.text || n.desc).toLowerCase();
+      return tokens.every((t) => line.includes(t));
+    });
   }
 
   /**
@@ -1326,17 +1588,73 @@ export class ZomatoAdapter {
    * picking the nearest by pixel distance adds the neighbouring dish, which
    * is how "Veg Taco" once became "Chicken Taco".
    */
+  /**
+   * The menu card belonging to `nameNode`, or null.
+   *
+   * Rejected outright if it covers more than one `dish_name`. Every control on
+   * these cards is found by resource-id, and each card repeats those ids — so
+   * the moment a "card" spans two dishes, `find(card, …)[0]` returns the
+   * NEIGHBOUR's button. That is how the sibling Swiggy adapter added a ₹219
+   * dish nobody ordered (2026-08-18); the anchoring here is tighter
+   * (`dish_name` desc equality), but the structural hole was the same.
+   *
+   * The climb is NOT shortened to guard this. `cardFor` returns the SHALLOWEST
+   * ancestor that holds a control, so a generous limit costs nothing and
+   * capping it would only make legitimate cards unreachable — the one-dish
+   * check is what makes the result safe. Returning null here fails the order
+   * closed, which beats tapping a control that might belong to another dish.
+   */
+  private cardForDish(nameNode: UiNode): UiNode | null {
+    const card = cardFor(
+      nameNode,
+      (n) => n.id === 'button_add' || n.id === 'dish_stepper' || n.id === 'button_remove',
+    );
+    if (!card) return null;
+    if (find(card, (n) => n.id === 'dish_name').length > 1) return null;
+    return card;
+  }
+
+  /**
+   * How many of `dishName` the menu card says are in the cart, or null when
+   * that cannot be read.
+   *
+   * The number comes from inside `dish_stepper`, never from the card at large:
+   * a card also carries its rating and its price, so a bare integer taken from
+   * anywhere in it could be either. A card still showing ADD means zero.
+   */
+  private async quantityOnCard(s: AppiumSession, dishName: string): Promise<number | null> {
+    const root = await this.tree(s);
+    const nameNode = find(root, (n) => n.id === 'dish_name' && n.desc === dishName)[0];
+    if (!nameNode) return null;
+    const card = this.cardForDish(nameNode);
+    if (!card) return null;
+    const stepper = find(card, (n) => n.id === 'dish_stepper')[0];
+    if (!stepper) return find(card, (n) => n.id === 'button_add').length ? 0 : null;
+    const digits = walk(stepper)
+      .map((n) => (n.text || n.desc).trim())
+      .find((v) => /^\d+$/.test(v));
+    return digits ? Number(digits) : null;
+  }
+
   private async addItem(s: AppiumSession, query: string, quantity: number): Promise<ResolvedItem> {
     const match = (await this.findDish(s, query)) ?? null;
     if (!match) throw new ItemUnresolvableError(query);
 
-    let added = 0;
+    // Converge on the requested quantity by READING the card's stepper, not by
+    // counting taps. A blind count cannot tell "the cart already had one" from
+    // "my tap missed" — both leave `added` looking right while the cart is
+    // wrong, and nothing downstream reads the cart's own lines to catch it.
+    // `removeItem` already works this way (the stepper collapsing back to ADD
+    // is its verdict); this brings adding up to the same standard.
+    let added = (await this.quantityOnCard(s, match.name)) ?? 0;
+    if (added) this.trace(`"${match.name}" is already in the cart ×${added}`);
+
     for (let guard = 0; added < quantity && guard < quantity + 6; guard++) {
       // Re-read the tree each time: adding an item re-renders the card.
       const root = await this.tree(s);
       const nameNode = find(root, (n) => n.id === 'dish_name' && n.desc === match.name)[0];
       if (!nameNode) throw new Error(`"${match.name}" scrolled out of view before it could be added`);
-      const card = cardFor(nameNode, (n) => n.id === 'button_add' || n.id === 'dish_stepper');
+      const card = this.cardForDish(nameNode);
       // Tap the ADD *label*, not `button_add`. Despite the name, button_add is
       // a narrow 70px strip to the RIGHT of the label (the stepper's "+" side)
       // and tapping its centre does nothing at all — which is why items were
@@ -1368,7 +1686,23 @@ export class ZomatoAdapter {
 
       await this.confirmCustomisation(s, match.name);
       await this.dismissUpsell(s);
-      added++;
+
+      const seen = await this.quantityOnCard(s, match.name);
+      if (seen === null) {
+        // The stepper could not be read on this screen. Fall back to counting
+        // the tap — but SAY so, because a silent fallback is indistinguishable
+        // from a verified add, and that is the whole failure this replaced.
+        this.trace(`could not read the stepper for "${match.name}"; counting the tap instead`);
+        added++;
+      } else if (seen <= added) {
+        throw new Error(
+          `"${match.name}" still reads ${seen} after an ADD tap — the control is not responding, so ` +
+            'the cart cannot be made to match the order',
+        );
+      } else {
+        added = seen;
+        this.trace(`"${match.name}" → ${added}`);
+      }
     }
     if (added < quantity) {
       throw new Error(`Could only add ${added} of ${quantity} × "${match.name}"`);
@@ -1409,7 +1743,7 @@ export class ZomatoAdapter {
           const root = await this.tree(s);
           const nameNode = find(root, (n) => n.id === 'dish_name' && n.desc === hit.name)[0];
           if (!nameNode) break;
-          const card = cardFor(nameNode, (n) => n.id === 'button_remove' || n.id === 'button_add');
+          const card = this.cardForDish(nameNode);
           const minus = card && find(card, (n) => n.id === 'button_remove')[0];
           if (!minus?.bounds) break; // stepper has collapsed back to ADD
           // Tap by coordinates, not resource-id + instance: every stepper on
@@ -1468,6 +1802,15 @@ export class ZomatoAdapter {
       await sleep(2500);
     }
 
+    // The BACK above usually drops the IME with the search overlay, but not
+    // always — and scrolling with it up glide-types the swipe into the search
+    // field, which silently corrupts the filter and makes the dish "missing".
+    // hideKeyboard() is safe HERE (unlike on the address sheet): the menu is a
+    // full activity, so a stray back-press semantic does not tear it down.
+    if (await s.keyboardShown()) {
+      await s.hideKeyboard();
+      await sleep(1200);
+    }
     for (let screen = 0; screen < 20; screen++) {
       const hit = this.bestOnScreen(await this.tree(s), query);
       if (hit) return hit;
@@ -1502,7 +1845,7 @@ export class ZomatoAdapter {
       if (confidence < MIN_CONFIDENCE) continue;
       if (best && confidence <= best.confidence) continue;
 
-      const card = cardFor(nameNode, (n) => n.id === 'button_add' || n.id === 'dish_stepper');
+      const card = this.cardForDish(nameNode);
       if (!card) continue;
       const pricePaise = this.priceOf(card);
       if (pricePaise === null) continue;
@@ -1567,6 +1910,51 @@ export class ZomatoAdapter {
   }
 
   /**
+   * Clear the Zomato Gold sheet if it is covering the screen, and say whether
+   * anything was dismissed.
+   *
+   * Dismissed by its ✕ — deliberately NOT by any button on it, because the
+   * primary one is "Add Gold to cart" and tapping that buys the subscription.
+   * BACK is the fallback; if neither works the caller is told, rather than
+   * being left to conclude that whatever is underneath does not exist. That is
+   * exactly what happened before this existed: the cart opened, this sheet
+   * covered it, and the run reported "Could not open the Zomato cart" with
+   * five later steps failing behind it (2026-08-18).
+   */
+  private async dismissGoldSheet(s: AppiumSession): Promise<boolean> {
+    const showing = async () =>
+      GOLD_SHEET.test(
+        walk(await this.tree(s))
+          .map((n) => (n.text || n.desc).trim())
+          .join(' | '),
+      );
+    if (!(await showing())) return false;
+    this.trace('Zomato Gold sheet is up; dismissing it (never its button)');
+
+    // BACK first, and deliberately so: it closes a modal without touching
+    // anything on it, where hunting for a ✕ risks tapping a same-looking icon
+    // that belongs to the screen underneath (the cart has one on its "Coupon
+    // not applied" row). Only if the sheet survives is its own close control
+    // sought, and then by content-desc alone — never by a bare glyph, and
+    // never by anything whose own text is the subscription CTA.
+    await s.back().catch(() => {});
+    await sleep(3000);
+    if (!(await showing())) return true;
+
+    const closer = walk(await this.tree(s)).find(
+      (n) =>
+        !!n.bounds &&
+        /close|cross|dismiss/i.test(n.desc) &&
+        !SUBSCRIPTION_TRAP.test((n.text || n.desc).trim()),
+    );
+    if (closer?.bounds) {
+      await s.tap((closer.bounds.x + closer.bounds.x2) / 2, (closer.bounds.y + closer.bounds.y2) / 2);
+      await sleep(3000);
+    }
+    return true;
+  }
+
+  /**
    * Open the cart via the bottom bar.
    *
    * The bar is a pair: title="N items added" and right_title="Continue".
@@ -1584,6 +1972,21 @@ export class ZomatoAdapter {
     return action ? { root, action } : null;
   }
 
+  /**
+   * The number on the cart bar ("3 items added"), or null if the bar is not up.
+   *
+   * Null is not "empty": the bar is absent on screens that are not a menu, and
+   * treating that as zero would report an emptied cart that is actually full.
+   */
+  private async cartBarCount(s: AppiumSession): Promise<number | null> {
+    const label = find(await this.tree(s), (n) =>
+      /^\d+\s+items?\s+added$/i.test((n.desc || n.text).trim()),
+    )[0];
+    if (!label) return null;
+    const m = /^(\d+)/.exec((label.desc || label.text).trim());
+    return m ? Number(m[1]) : null;
+  }
+
   private async openCart(s: AppiumSession) {
     await this.closeMenuSearch(s);
     for (let attempt = 0; attempt < 4; attempt++) {
@@ -1594,11 +1997,18 @@ export class ZomatoAdapter {
       }
       await this.clickNode(s, bar.root, bar.action);
       await sleep(8000);
+      // The Gold sheet slides up over the cart as it opens, and while it is
+      // there every read is of the sheet — so clear it BEFORE judging whether
+      // the cart appeared.
+      await this.dismissGoldSheet(s);
       // Tapping the bar does not always land on the cart — verify by the bill,
       // otherwise later steps read an empty screen and conclude, wrongly, that
       // no payment is on offer.
       if (await this.onCart(s)) return;
       this.trace('cart did not open on that tap; retrying');
+    }
+    if (await this.dismissGoldSheet(s)) {
+      if (await this.onCart(s)) return;
     }
     if (await this.onCart(s)) return;
     throw new Error('Could not open the Zomato cart');
@@ -1635,31 +2045,365 @@ export class ZomatoAdapter {
   }
 
   /**
-   * Confirm and pay by cash on delivery. THIS COMMITS THE ORDER — real food,
-   * real money on delivery. Called once, never auto-retried.
+   * Confirm and pay. THIS COMMITS THE ORDER — real food, and either real money
+   * off the wallet now or real cash owed on delivery. Called once, never
+   * auto-retried.
    *
    * Continues from where buildCart left off: cart filled, on the cart screen.
    */
   async placeOrder(s: AppiumSession, req: OrderRequest): Promise<PlacedOrder> {
     await this.reachPayment(s, req.address, req.recipient);
+    return req.payment === 'zomato_money'
+      ? this.payWithZomatoMoney(s, req)
+      : this.payOnDelivery(s, req);
+  }
 
-    const cod = await this.findCod(s);
-    if (!cod) throw new Error('Zomato is not offering Cash on Delivery for this order');
-    const label = (await s.text(cod).catch(() => '')) || 'Pay on delivery';
+  /**
+   * Pay from the Zomato Money wallet. THIS COMMITS THE ORDER and the money
+   * leaves the wallet immediately — unlike cash on delivery, there is no gap in
+   * which a person could refuse the food.
+   *
+   * The wallet is the one prepaid method a bot can finish on its own: the
+   * balance is already held by Zomato, so spending it needs no bank round-trip,
+   * no CVV and no 3DS OTP. Everything else on that screen does.
+   *
+   * Every step that could go wrong takes the SAME exit — a
+   * PaymentUnavailableError raised before anything is tapped — because the
+   * alternative, quietly falling back to the cash button sitting next to it,
+   * would put a stranger's cash obligation on someone's doorstep.
+   */
+  private async payWithZomatoMoney(s: AppiumSession, req: OrderRequest): Promise<PlacedOrder> {
+    // Price it from the cart footer first: once the payment screen is open the
+    // bill breakdown is gone, and the cap has to be checked against a figure
+    // read on a screen we can still verify the address on.
+    const cartTotalPaise = await this.payableTotalPaise(s);
+    this.assertWithinCap(cartTotalPaise, req);
+
+    await this.openPaymentScreen(s);
+
+    const wallet = await this.findWalletRow(s);
+    if (!wallet) {
+      throw new PaymentUnavailableError(
+        'zomato_money',
+        'the payment screen lists no "Zomato Money" option — the wallet may not be ' +
+          'enabled on this account, or this build hides it until it has a balance',
+      );
+    }
+    if (wallet.balancePaise === null) {
+      throw new PaymentUnavailableError(
+        'zomato_money',
+        `found the wallet row (${JSON.stringify(wallet.label)}) but no balance on it, so there is ` +
+          'no way to know it covers the bill',
+      );
+    }
+    this.trace(`Zomato Money balance: ${rupees(wallet.balancePaise)}`);
+
+    // Partial wallet payment is not usable unattended: Zomato would apply what
+    // there is and ask for the rest by card or UPI, which needs an OTP nobody
+    // is here to type. So the balance must cover the whole bill.
+    if (wallet.balancePaise < cartTotalPaise) {
+      throw new PaymentUnavailableError(
+        'zomato_money',
+        `balance ${rupees(wallet.balancePaise)} does not cover the bill ${rupees(cartTotalPaise)} — ` +
+          'top the wallet up in the app, or order with "payment": "cod"',
+        wallet.balancePaise,
+      );
+    }
+
+    await this.selectWallet(s, wallet);
+
+    // The CTA carries the figure that will actually be charged, and it is not
+    // always the cart's: a wallet promo or a re-applied offer can move it
+    // between screens. Whatever it says is what the cap is judged against.
+    const cta = await this.findPayCta(s);
+    if (!cta?.bounds) {
+      throw new PaymentUnavailableError(
+        'zomato_money',
+        'no pay button appeared after selecting the wallet',
+        wallet.balancePaise,
+      );
+    }
+    const ctaText = (cta.text || cta.desc).trim();
+    const chargedPaise = parseAmountPaise(ctaText) ?? cartTotalPaise;
+    this.assertWithinCap(chargedPaise, req);
+    if (chargedPaise > wallet.balancePaise) {
+      throw new PaymentUnavailableError(
+        'zomato_money',
+        `the pay button asks for ${rupees(chargedPaise)}, more than the ${rupees(wallet.balancePaise)} in the wallet`,
+        wallet.balancePaise,
+      );
+    }
+
+    this.trace(`about to commit: "${ctaText}" for ${chargedPaise} paise from Zomato Money`);
+    await s.tap((cta.bounds.x + cta.bounds.x2) / 2, (cta.bounds.y + cta.bounds.y2) / 2);
+
+    // Past this point the order may exist even if the confirmation is never
+    // read, and the wallet may already have been debited.
+    const confirmed = await s.waitFor(UIA, SEL.orderConfirmed, 90_000);
+    if (!confirmed) {
+      throw new Error(
+        'Tapped pay with Zomato Money but saw no confirmation screen — CHECK THE APP and the ' +
+          'wallet balance before retrying, the order may have gone through and the money may already be spent',
+      );
+    }
+    return {
+      platformOrderId: await this.readOrderId(s),
+      totalPaise: chargedPaise,
+      paymentMethod: 'zomato_money',
+      walletBalancePaise: wallet.balancePaise,
+    };
+  }
+
+  /**
+   * Open the list of payment methods, i.e. get off the cart's two-button
+   * footer and onto the screen where the wallet lives.
+   *
+   * "Pay now" (`button_section2_text_1`) is the door, and it is deliberately
+   * checked by its LABEL before being tapped: it sits directly beside the cash
+   * button that commits an order, and the two swap places between builds.
+   */
+  private async openPaymentScreen(s: AppiumSession): Promise<void> {
+    if (await this.onPaymentScreen(s)) return;
+
+    const payNow = await s.findOrNull(UIA, SEL.payNowButton);
+    if (payNow) {
+      const label = (await s.text(payNow).catch(() => '')) || '';
+      // "Pay on delivery" in this slot would be the COD commit — never tapped
+      // here, since this method must not place anything.
+      if (/delivery|cash/i.test(label)) {
+        throw new PaymentUnavailableError(
+          'zomato_money',
+          `the "pay now" slot reads "${label}", which is the cash-on-delivery commit — refusing to tap it`,
+        );
+      }
+      this.trace(`opening payment methods via "${label || 'Pay now'}"`);
+      await s.click(payNow);
+      // Generously: this screen fetches the account's methods over the network,
+      // and a fixed 8s wait read the still-loading cart as "no payment screen"
+      // on a perfectly good tap. Polling to 30s costs nothing when it is quick.
+      if (await this.waitForPaymentScreen(s, 30_000)) return;
+
+      // The tap may simply not have landed — `button_section2_text_1` is the
+      // LABEL inside the red button, the same shape as the ADD control that
+      // silently did nothing until it was aimed at the label instead. Aim at
+      // the button's own box once before giving up.
+      const box = walk(await this.tree(s)).find((n) => n.id === 'button_section2_text_1' && !!n.bounds);
+      if (box?.bounds) {
+        this.trace('retrying "Pay now" by its bounds');
+        await s.tap((box.bounds.x + box.bounds.x2) / 2, (box.bounds.y + box.bounds.y2) / 2);
+        if (await this.waitForPaymentScreen(s, 20_000)) return;
+      }
+    }
+
+    // Some builds route through the cart CTA instead, which reads "Change
+    // payment method" once an address exists.
+    const cta = await s.findOrNull(UIA, SEL.addressAction);
+    if (cta) {
+      const label = (await s.text(cta).catch(() => '')) || '';
+      if (/payment/i.test(label)) {
+        this.trace(`opening payment methods via "${label}"`);
+        await s.click(cta);
+        if (await this.waitForPaymentScreen(s, 30_000)) return;
+      }
+    }
+    if (await this.onPaymentScreen(s)) return;
+    throw new PaymentUnavailableError(
+      'zomato_money',
+      'could not open the payment-methods screen from the cart',
+    );
+  }
+
+  /** Poll for the payment screen, since it loads the account's methods over the network. */
+  private async waitForPaymentScreen(s: AppiumSession, timeoutMs: number): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      if (await this.onPaymentScreen(s)) return true;
+      if (Date.now() >= deadline) return false;
+      await sleep(2500);
+    }
+  }
+
+  /**
+   * Is a payment-method list on screen?
+   *
+   * Four independent tells, because the header wording varies by build. The
+   * activity name is the strongest — but note what is NOT used: the cart's own
+   * "Cash or UPI" subtitle. Treating a bare "UPI" as proof would call the CART
+   * a payment screen, and the wallet would then be looked for on a screen that
+   * has none.
+   */
+  private async onPaymentScreen(s: AppiumSession): Promise<boolean> {
+    if (/payment|checkout\.pay/i.test(await s.currentActivity().catch(() => ''))) return true;
+    if (await s.findOrNull(UIA, SEL.paymentScreenTitle)) return true;
+    if (await s.findOrNull(UIA, SEL.zomatoMoneyRow)) return true;
+    return !!(await s.findOrNull(UIA, SEL.paymentMethodList));
+  }
+
+  /**
+   * The Zomato Money row, its balance, and the card it belongs to.
+   *
+   * The balance is read from the wallet's own card subtree rather than from the
+   * first ₹ on screen — the payment list is full of other amounts (the bill
+   * header, "₹50 cashback" strips, other methods' offers) and picking the wrong
+   * one would authorise a payment the wallet cannot actually cover.
+   *
+   * Below-the-fold rows are real, so absence only counts after scrolling.
+   */
+  private async findWalletRow(
+    s: AppiumSession,
+  ): Promise<{ node: UiNode; card: UiNode; label: string; balancePaise: number | null } | null> {
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const root = await this.tree(s);
+      const node = walk(root).find((n) => WALLET_NAME.test(n.text || n.desc) && !!n.bounds);
+      if (node) {
+        // Climb to the smallest subtree that also holds an amount or a toggle:
+        // that is the row, and nothing in it belongs to a neighbouring method.
+        const card =
+          cardFor(node, (n) => parseAmountPaise(n.text || n.desc) !== null || isToggle(n), 5) ??
+          node.parent ??
+          node;
+        const label = (node.text || node.desc).trim();
+        const balancePaise = walk(card)
+          .map((n) => (n.text || n.desc).trim())
+          // "₹500 off" and similar promos are not balances.
+          .filter((v) => v && !/off\b|cashback|save|discount/i.test(v))
+          .map(parseAmountPaise)
+          .find((p): p is number => p !== null) ?? null;
+        return { node, card, label, balancePaise };
+      }
+      await s.scrollDown();
+      await sleep(1500);
+    }
+    return null;
+  }
+
+  /**
+   * Make Zomato Money the selected method, and prove it.
+   *
+   * "Prove it" is the point: the pay button charges whatever is selected, and
+   * the default selection on that screen is usually a saved card or UPI. A tap
+   * that silently missed would otherwise be discovered as a card payment that
+   * hangs waiting for an OTP — or worse, one that goes through.
+   */
+  private async selectWallet(
+    s: AppiumSession,
+    wallet: { node: UiNode; card: UiNode; label: string },
+  ): Promise<void> {
+    // Scoped to the wallet's own card, and to wordings that actually mean "not
+    // enough". A bare "Add money" link sits beside the wallet whatever the
+    // balance is, so treating that as a shortfall would refuse every order.
+    const shortfall = walk(wallet.card)
+      .map((n) => (n.text || n.desc).trim())
+      .find((v) => /insufficient|not enough|low balance/i.test(v));
+    if (shortfall) {
+      throw new PaymentUnavailableError('zomato_money', `the wallet row says "${shortfall}"`);
+    }
+
+    if (walletSelected(wallet.card)) {
+      this.trace('Zomato Money is already the selected method');
+      return;
+    }
+
+    // Prefer the row's own toggle/radio; fall back to the row itself, which is
+    // tappable on builds that render the control as an undecorated view.
+    const target = walk(wallet.card).find((n) => isToggle(n) && !!n.bounds) ?? wallet.node;
+    const b = target.bounds ?? wallet.node.bounds;
+    if (!b) throw new PaymentUnavailableError('zomato_money', 'the wallet row has no tappable bounds');
+    await s.tap((b.x + b.x2) / 2, (b.y + b.y2) / 2);
+    await sleep(4000);
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const root = await this.tree(s);
+      const again = walk(root).find((n) => WALLET_NAME.test(n.text || n.desc));
+      const card = again
+        ? (cardFor(again, (n) => isToggle(n) || parseAmountPaise(n.text || n.desc) !== null, 5) ??
+          again.parent ??
+          again)
+        : null;
+      if (card && walletSelected(card)) {
+        this.trace('Zomato Money selected');
+        return;
+      }
+      // Some builds show no state on the row at all and instead rewrite the
+      // pay button — "Pay ₹197.72 using Zomato Money". That is just as good a
+      // proof, and on those builds it is the only one available.
+      if (walk(root).some((n) => /pay\b/i.test(n.text || n.desc) && WALLET_NAME.test(n.text || n.desc))) {
+        this.trace('pay button names Zomato Money');
+        return;
+      }
+      await sleep(2500);
+    }
+    throw new PaymentUnavailableError(
+      'zomato_money',
+      'tapped the Zomato Money row but the screen never showed it as the selected method — ' +
+        'refusing to press pay, because that would charge whatever is selected instead',
+    );
+  }
+
+  /**
+   * The button that commits a wallet payment.
+   *
+   * Anything mentioning delivery or cash is excluded outright: on this screen
+   * that is the COD commit, and tapping it would place an order the caller
+   * asked to pay for from the wallet.
+   */
+  private async findPayCta(s: AppiumSession): Promise<UiNode | undefined> {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const hit = walk(await this.tree(s)).find((n) => {
+        const v = (n.text || n.desc).trim();
+        if (!v || v.length > 60 || !n.bounds) return false;
+        if (/on delivery|cash|add money|recharge/i.test(v)) return false;
+        return /^(pay|proceed to pay|make payment|place order|confirm (and )?pay)\b/i.test(v);
+      });
+      if (hit) return hit;
+      await s.scrollDown();
+      await sleep(1500);
+    }
+    return undefined;
+  }
+
+  /** The bill as the cart's own footer states it, falling back to the bill row. */
+  private async payableTotalPaise(s: AppiumSession): Promise<number> {
+    const amountEl = await s.findOrNull(UIA, SEL.toPayAmount);
+    return amountEl ? parsePaise(await s.text(amountEl)) : this.readTotalPaise(s);
+  }
+
+  /** The caller's ceiling, re-checked against a live figure. */
+  private assertWithinCap(totalPaise: number, req: OrderRequest): void {
+    if (totalPaise > req.maxTotalPaise) {
+      throw new Error(`Total ${totalPaise} exceeds cap ${req.maxTotalPaise} at payment time`);
+    }
+  }
+
+  /** The order id off the confirmation screen; "unknown" is not fatal. */
+  private async readOrderId(s: AppiumSession): Promise<string> {
+    const idEl = await s.findOrNull(UIA, 'new UiSelector().textMatches("(?i).*order.*(id|#).*")');
+    return idEl ? (await s.text(idEl).catch(() => '')).trim() || 'unknown' : 'unknown';
+  }
+
+  /**
+   * Confirm and pay by cash on delivery. THIS COMMITS THE ORDER — real food,
+   * real money on delivery.
+   */
+  private async payOnDelivery(s: AppiumSession, req: OrderRequest): Promise<PlacedOrder> {
+    const control = await this.codControl(s);
+    if (!control) throw new Error('Zomato is not offering Cash on Delivery for this order');
+    const { el: cod, label } = control;
+    // No default. This check exists to stop the bot committing an order through
+    // a button it has not identified, and defaulting an unreadable label to
+    // "Pay on delivery" made it pass on exactly the evidence it was meant to
+    // demand. An unreadable button is an unidentified button.
     if (!/delivery/i.test(label)) {
-      throw new Error(`Expected a pay-on-delivery button, found "${label}" — refusing to tap it`);
+      throw new Error(
+        `Expected a pay-on-delivery button, found ${label ? `"${label}"` : 'one whose label could not be read'} — refusing to tap it`,
+      );
     }
 
     // The amount shown beside the button is the authoritative figure, and this
     // is the LAST check before the order is committed.
-    const amountEl = await s.findOrNull(UIA, SEL.toPayAmount);
-    const totalPaise = amountEl
-      ? parsePaise(await s.text(amountEl))
-      : await this.readTotalPaise(s);
+    const totalPaise = await this.payableTotalPaise(s);
     this.trace(`about to commit: ${label} for ${totalPaise} paise`);
-    if (totalPaise > req.maxTotalPaise) {
-      throw new Error(`Total ${totalPaise} exceeds cap ${req.maxTotalPaise} at payment time`);
-    }
+    this.assertWithinCap(totalPaise, req);
 
     await s.click(cod);
 
@@ -1673,9 +2417,11 @@ export class ZomatoAdapter {
       );
     }
 
-    const idEl = await s.findOrNull(UIA, 'new UiSelector().textMatches("(?i).*order.*(id|#).*")');
-    const platformOrderId = idEl ? (await s.text(idEl).catch(() => '')).trim() || 'unknown' : 'unknown';
-    return { platformOrderId, totalPaise };
+    return {
+      platformOrderId: await this.readOrderId(s),
+      totalPaise,
+      paymentMethod: 'cod',
+    };
   }
 }
 

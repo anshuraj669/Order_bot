@@ -1,0 +1,15 @@
+{
+  "restaurant": "Bonkers Cafe",
+  "items": [
+    { "name": "Lacha Paratha", "quantity": 4 }
+  ],
+  "maxTotal": 250,
+  "payment": "swiggy_money",
+  "recipient": {"name":  "Rajesh Kumar", "phone": "8789482297"},
+  "address": {
+    "locality": "R.K Colony, Bazar Samiti Road, Patna",
+    "flat": "Ground Floor, Manimala Bhawan",
+    "landmark": "Near Power House, Bakri Mandi",
+    "label": "Father"
+  }
+}

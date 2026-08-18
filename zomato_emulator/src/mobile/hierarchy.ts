@@ -17,6 +17,15 @@ export interface UiNode {
   text: string;
   desc: string;
   cls: string;
+  /**
+   * The two state attributes a payment screen actually uses. A radio or toggle
+   * carries `checked`; a whole row highlighted as the current choice carries
+   * `selected`. Without them there is no way to tell "Zomato Money is the
+   * selected method" from "Zomato Money is merely listed" — and the difference
+   * decides which account gets charged.
+   */
+  checked: boolean;
+  selected: boolean;
   bounds: { x: number; y: number; x2: number; y2: number } | null;
   children: UiNode[];
   parent: UiNode | null;
@@ -38,7 +47,8 @@ function parseBounds(raw: string): UiNode['bounds'] {
  */
 export function parseHierarchy(xml: string, pkg: string): UiNode {
   const root: UiNode = {
-    tag: 'root', id: '', text: '', desc: '', cls: '', bounds: null, children: [], parent: null,
+    tag: 'root', id: '', text: '', desc: '', cls: '',
+    checked: false, selected: false, bounds: null, children: [], parent: null,
   };
   const stack: UiNode[] = [root];
 
@@ -61,6 +71,8 @@ export function parseHierarchy(xml: string, pkg: string): UiNode {
       text: decode(attrs['text'] ?? ''),
       desc: decode(attrs['content-desc'] ?? ''),
       cls: attrs['class'] ?? tag!,
+      checked: attrs['checked'] === 'true',
+      selected: attrs['selected'] === 'true',
       bounds: parseBounds(attrs['bounds'] ?? ''),
       children: [],
       parent: stack[stack.length - 1]!,

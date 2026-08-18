@@ -1,0 +1,8 @@
+{
+  "restaurant": "Domino's Pizza",
+  "items": [
+    { "name": "Garlic Breadsticks", "quantity": 1 }
+  ],
+  "maxTotal": 250,
+  "payment": "swiggy_money"
+}

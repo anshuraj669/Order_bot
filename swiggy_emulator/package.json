@@ -1,0 +1,28 @@
+{
+  "name": "orderbot-swiggy-app",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "emulator": "bash scripts/start-emulator.sh",
+    "appium": "bash scripts/start-appium.sh",
+    "install-app": "bash scripts/install-swiggy.sh",
+    "calibrate": "tsx tools/calibrate-swiggy.ts",
+    "probe": "tsx tools/probe-swiggy-app.ts",
+    "build": "tsc -p tsconfig.json",
+    "order": "tsx tools/order-swiggy.ts"
+  },
+  "dependencies": {
+    "dotenv": "^17.4.2",
+    "fastify": "^4.28.1",
+    "zod": "^3.23.8"
+  },
+  "devDependencies": {
+    "@types/node": "^22.9.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.6.3"
+  }
+}

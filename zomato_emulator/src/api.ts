@@ -35,7 +35,10 @@ import {
   AttestationBlockedError,
   DeliveryAddressSchema,
   ItemUnresolvableError,
+  normalisePaymentMethod,
   OrderRequestSchema,
+  PAYMENT_LABEL,
+  PaymentUnavailableError,
   RecipientUnsupportedError,
   rupees,
   SessionExpiredError,
@@ -193,6 +196,7 @@ app.post('/restaurants', async (req) => {
  *     "items":      [ { "name": "Tandoori Loaded Veg Taco", "quantity": 1 } ],
  *     "maxTotal":   600,                       // rupees; hard ceiling
  *     "recipient":  { "name": "Anita Kumari", "phone": "9876543210" },
+ *     "payment":    "zomato_money",            // or "cod" (default)
  *     "confirm":    true                       // false ⇒ price it and stop
  *   }
  *
@@ -204,11 +208,18 @@ app.post('/restaurants', async (req) => {
  * reach the restaurant and rider instead of the account owner's. The linked
  * account still pays. If Zomato will not accept the recipient the order FAILS
  * (`recipient_unsupported`) rather than going out under the wrong contact.
+ *
+ * `payment` is `"cod"` (cash owed at the door, nothing charged now) or
+ * `"zomato_money"` (the in-app prepaid wallet, debited immediately). If the
+ * wallet is missing, short of the bill, or cannot be confirmed as the selected
+ * method, the order FAILS with `payment_unavailable` — it never falls back to
+ * cash, because owing a rider money is not what the caller asked for.
  */
 const PlaceOrderSchema = OrderRequestSchema.omit({
   items: true,
   maxTotalPaise: true,
   restaurantHint: true,
+  payment: true,
 })
   .extend({
     restaurant: z.string().min(2).optional(),
@@ -233,6 +244,13 @@ const PlaceOrderSchema = OrderRequestSchema.omit({
      * to the ten digits Zomato's field takes.
      */
     recipient: z.object({ name: z.string().min(2).max(60), phone: z.string() }).optional(),
+    /**
+     * "cod" (default) or "zomato_money" — the in-app prepaid wallet, which is
+     * charged the moment the order is placed. Loose spellings such as "wallet"
+     * or "Zomato Money" are accepted. Anything else is rejected rather than
+     * quietly downgraded to cash.
+     */
+    payment: z.string().optional(),
     confirm: z.boolean().default(false),
   })
   .transform((b, ctx) => {
@@ -264,6 +282,21 @@ const PlaceOrderSchema = OrderRequestSchema.omit({
       }
       recipient = { name: b.recipient.name.trim(), phone: digits };
     }
+    let payment: OrderRequest['payment'] = 'cod';
+    if (b.payment !== undefined) {
+      const method = normalisePaymentMethod(b.payment);
+      if (!method) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['payment'],
+          message:
+            `unsupported payment method ${JSON.stringify(b.payment)} — use "cod" or "zomato_money". ` +
+            'Cards, netbanking and UPI need an OTP on every transaction, so a bot cannot complete them',
+        });
+        return z.NEVER;
+      }
+      payment = method;
+    }
     return {
       confirm: b.confirm,
       order: {
@@ -272,7 +305,7 @@ const PlaceOrderSchema = OrderRequestSchema.omit({
         maxTotalPaise,
         address: b.address,
         recipient,
-        payment: b.payment,
+        payment,
       } satisfies OrderRequest,
     };
   });
@@ -287,6 +320,10 @@ interface OrderRecord {
   platformOrderId?: string;
   /** Set when the order was placed for someone other than the account owner. */
   recipient?: { name: string; phone: string };
+  /** How it was paid — "cod" or "zomato_money". */
+  payment?: string;
+  /** Wallet balance immediately before the charge, when the wallet was used. */
+  walletBalance?: string;
   error?: string;
 }
 
@@ -343,10 +380,15 @@ app.post('/orders', async (req, reply) => {
         deliverTo: order.recipient
           ? { name: order.recipient.name, phone: order.recipient.phone }
           : 'account owner',
+        // Echoed for the same reason as deliverTo: the caller should be able to
+        // see, before confirming, whether this will debit the wallet now or
+        // leave cash owed at the door.
+        payment: order.payment,
+        paymentLabel: PAYMENT_LABEL[order.payment],
       };
 
       if (!confirm) {
-        logOrder({ id, at: new Date().toISOString(), status: 'quoted', restaurant: view.restaurant, items: view.items, total: view.total, recipient: order.recipient });
+        logOrder({ id, at: new Date().toISOString(), status: 'quoted', restaurant: view.restaurant, items: view.items, total: view.total, recipient: order.recipient, payment: order.payment });
         return reply.code(200).send({
           id,
           status: 'quoted',
@@ -375,13 +417,29 @@ app.post('/orders', async (req, reply) => {
           total: rupees(placed.totalPaise),
           platformOrderId: placed.platformOrderId,
           recipient: order.recipient,
+          payment: placed.paymentMethod,
+          walletBalance:
+            placed.walletBalancePaise !== undefined ? rupees(placed.walletBalancePaise) : undefined,
         });
         return reply.code(201).send({
           id,
           status: 'placed',
-          paid: true,
+          // COD is not paid yet — the cash is owed at the door. Only the wallet
+          // has actually moved money by this point, and saying otherwise would
+          // misreport what happened.
+          paid: placed.paymentMethod === 'zomato_money',
+          payment: placed.paymentMethod,
+          paymentLabel: PAYMENT_LABEL[placed.paymentMethod],
           platformOrderId: placed.platformOrderId,
           total: rupees(placed.totalPaise),
+          ...(placed.walletBalancePaise !== undefined
+            ? {
+                wallet: {
+                  balanceBefore: rupees(placed.walletBalancePaise),
+                  balanceAfter: rupees(Math.max(0, placed.walletBalancePaise - placed.totalPaise)),
+                },
+              }
+            : {}),
           cart: view,
         });
       } catch (err) {
@@ -391,6 +449,16 @@ app.post('/orders', async (req, reply) => {
         // the caller can safely fix the recipient and retry.
         if (err instanceof RecipientUnsupportedError) {
           throw new HttpError(422, 'recipient_unsupported', message, { cart: view });
+        }
+        // Also raised before anything is committed: the wallet was missing,
+        // short, or could not be confirmed as selected. Nothing was ordered and
+        // nothing was charged, so the caller can top up or re-send with "cod".
+        if (err instanceof PaymentUnavailableError) {
+          throw new HttpError(409, 'payment_unavailable', message, {
+            payment: err.method,
+            walletBalance: err.balancePaise !== undefined ? rupees(err.balancePaise) : undefined,
+            cart: view,
+          });
         }
         // Anything else: the tap may have landed even though we failed to
         // confirm it.

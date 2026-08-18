@@ -18,6 +18,12 @@ integrations. The app is what's left.
 - **Ordering up to the cart is calibrated and repeatable**: delivery home →
   search → restaurant → in-menu dish search → add → cart → live bill total.
   A quote takes about two minutes.
+- **The payment screen is reached and read.** `npm run selftest` walked all 24
+  steps on 2026-08-18 — **23 passed, 0 failed, 1 skipped** — ending on
+  `PaymentsOptionsActivityV5`, then removing the item and verifying the cart
+  empty. The one skip is Zomato Money *selection*, which needs an account that
+  holds a balance; this one does not, and the bot correctly reports that rather
+  than guessing.
 
 **Checkout is calibrated too, as of the address work.** Zomato will not show
 any payment method — cash included — until an address is *saved on the
@@ -33,9 +39,96 @@ Pay now                             #button_section2_text_1
 ```
 
 **The only thing never executed is the final tap.** `placeOrder` locates that
-"Pay on delivery" button, re-checks the live total against the cap, and taps
-it — but no run has ever done so, because that commits a real order. The
-confirmation screen it waits for afterwards is therefore still a guess.
+"Pay on delivery" button, identifies it by its label, re-checks the live total
+against the cap, and taps it — but no run has ever done so, because that
+commits a real order. The confirmation screen it waits for afterwards is
+therefore still a guess.
+
+Both payment methods start from this footer: COD taps the left button,
+`zomato_money` goes through "Pay now" into the methods list.
+
+### Paying with Zomato Money
+
+`"payment": "zomato_money"` pays from Zomato's own prepaid wallet instead of
+leaving cash owed at the door. It is the only *prepaid* method a bot can
+finish alone: the balance already sits with Zomato, so spending it needs no
+bank round-trip, no CVV and no 3DS OTP — which is exactly what rules out
+cards, netbanking and UPI (see RBI's additional-factor mandate below).
+
+What the bot does, in order:
+
+1. prices the cart from its own footer and checks the cap **before** leaving
+   the cart screen, where the address is still verifiable;
+2. opens the methods list via "Pay now" — refusing to tap that slot if it
+   reads "Pay on delivery", since on some builds that is the cash commit;
+3. finds the **Zomato Money** row and reads the balance *out of that row's own
+   card subtree*, never the first ₹ on screen (the list is full of other
+   amounts: the bill header, "₹50 cashback" strips, other methods' offers);
+4. refuses unless the balance covers the **whole** bill — a partial wallet
+   payment leaves a remainder that needs an OTP nobody is here to type;
+5. selects the wallet and **proves** it is selected (a checked toggle, a
+   selected row, or a pay button that names the wallet). The pay button charges
+   whatever is selected, and the default is usually a saved card;
+6. re-checks the cap against the figure on the pay button — a wallet promo can
+   move it between screens — then taps once.
+
+Any of 2–5 failing raises `payment_unavailable` **before** anything is
+committed. It never falls back to cash: someone who asked to spend wallet
+balance has not agreed to owe a rider money at their door.
+
+The response distinguishes the two: a wallet order comes back `"paid": true`
+with the balance before and after, a COD order `"paid": false`, because the
+cash has not moved yet.
+
+```bash
+curl -sX POST localhost:3004/orders -H 'content-type: application/json' -d '{
+  "address":    { "location": "Kankarbagh, Patna" },
+  "restaurant": "Domino'\''s Pizza",
+  "items":      ["Garlic Breadsticks"],
+  "maxTotal":   400,
+  "payment":    "zomato_money",
+  "confirm":    true
+}'
+```
+
+```json
+{ "status": "placed", "paid": true,
+  "payment": "zomato_money", "paymentLabel": "Zomato Money",
+  "platformOrderId": "…", "total": "₹197.72",
+  "wallet": { "balanceBefore": "₹500.00", "balanceAfter": "₹302.28" } }
+```
+
+Not enough in the wallet, and nothing happens:
+
+```json
+{ "error": "payment_unavailable", "walletBalance": "₹120.00",
+  "message": "Cannot pay with Zomato Money: balance ₹120.00 does not cover the bill ₹197.72 — top the wallet up in the app, or order with \"payment\": \"cod\"" }
+```
+
+**What the payment screen actually is** (verified live 2026-08-15, no order
+placed): "Pay now" opens
+`payments.zomato.paymentkit.paymentspagev5.ui.PaymentsOptionsActivityV5`,
+titled "Bill total: ₹198.12" (`#page_title`). It took roughly 10s to load,
+which is why `openPaymentScreen` polls to 30s rather than waiting a fixed 8 —
+the fixed wait read a still-loading screen as "no payment screen" on a
+perfectly good tap.
+
+On the test account it lists: add credit/debit cards, Add Pluxee, "Pay by any
+UPI app" (*UPI apps not installed/setup*), **Wallets** — Amazon Pay Balance and
+Mobikwik, both unlinked — Netbanking, and Pay Later. **No Zomato Money row.**
+Zomato shows the wallet only when the account holds a balance, so
+`"payment": "zomato_money"` on a zero-balance account fails with
+`payment_unavailable` and orders nothing, which is the intended behaviour.
+Load the wallet (gift card or a refund) and the row appears; that is the state
+the row-and-balance selectors still need a live pass against.
+
+**The wallet selectors are UNCALIBRATED.** Nothing past the cart footer carries
+a resource-id on 19.7.6.1, so the row is matched on the wallet's name ("Zomato
+Money", or "Zomato Credits" on older builds) and read from the surrounding
+card, the same way the address screens are handled. `npm run rehearse` now
+opens the methods list and prints what it finds there — read-only, nothing
+selected, nothing paid — which is the way to check this against a live account
+before trusting it with an order.
 
 ### One saved address, many users
 
@@ -66,32 +159,113 @@ account — payment, order history and the single address slot are all shared,
 so genuinely many users still wants one account per user, as the Swiggy side is
 designed.
 
-## Setup
+## Starting the bot
 
-Needs **Node 20+**, the Android SDK, and Appium with the uiautomator2 driver.
-All three are already present on this machine (`~/Android/Sdk`, Appium 3.2.0
-with the uiautomator2 driver 6.8.2).
+Four things have to be up, in this order, before anything can be ordered: the
+**emulator**, a **GPS fix**, the **Appium server**, and then whatever you are
+running — the API, a quote, or the selftest. Each step below has a check, so a
+failure surfaces where it happens rather than three steps later as a confusing
+selector error.
+
+### Every time
 
 ```bash
-nvm use
+cd zomato_emulator
+
+# 0. Node 20+ for everything. The system node here is v18, and Appium 3 will
+#    not start on it (ERR_REQUIRE_ESM from package-directory).
+export PATH="$HOME/.nvm/versions/node/v22.22.3/bin:$PATH"   # or: nvm use 22
+node -v                                    # must print v20+ / v22+
+
+# 1. Boot the AVD. Headless by default; SHOW=1 opens a window you can watch.
+npm run emulator                           # SHOW=1 npm run emulator
+adb devices                                # → emulator-5554  device
+
+# 2. Give it a GPS fix inside India. REQUIRED AFTER EVERY BOOT — the AVD starts
+#    with -no-snapshot, so it comes up with no location and Zomato renders an
+#    empty home screen. Longitude first, then latitude; this is Patna.
+adb emu geo fix 85.1376 25.5941
+adb shell dumpsys location | grep -m1 "last location"      # → 25.5941,85.1376
+
+# 3. Appium, in its own terminal — it must stay running.
+npm run appium
+curl -s localhost:4723/wd/hub/status       # → {"value":{"ready":true,…}}
+
+# 4. Anything that drives the app (a fourth terminal):
+npm run api                                # the ordering API on :3004
+npm run selftest                           # 24-step health check, orders nothing
+npm run quote -- "Domino's Pizza" "Garlic Breadsticks"     # price a cart
+npm run rehearse                           # narrated dry run with screenshots
+```
+
+Confirm the whole stack in one call — this touches the device, so it is a real
+end-to-end answer, not just a liveness ping:
+
+```bash
+curl -s localhost:3004/session | jq
+# { "device": "emulator-5554", "loggedIn": true,
+#   "canOrder": false, "payEnabled": false,
+#   "blockedBy": "pay_disabled — start the server with ORDER_API_ALLOW_PAY=true" }
+```
+
+`canOrder: false` is the normal, safe state. The API prices carts and refuses
+to spend; see **Letting it actually order** below.
+
+### First time only
+
+```bash
 npm install
-cp .env.example .env
-
-npm run emulator      # 1. boot the AVD (headless; SHOW=1 to watch)
-npm run appium        # 2. Appium server — separate terminal, must stay up
-npm run install-app -- ~/Downloads/zomato.apkm    # 3. sideload the app
-npm run login         # 4. one-time: phone + OTP
-npm run api           # 5. serves the ordering API on :3004
-
-npm run quote -- "Domino's Pizza" "Garlic Breadsticks"   # price a cart, no order
+cp .env.example .env          # every value in it is already the default
+npm run install-app -- ~/Downloads/zomato.apkm     # sideload the app
+npm run login                                      # phone + OTP, once
 ```
 
-The emulator needs a real GPS fix or Zomato shows nothing (it operates in
-India/UAE only, and the default emulator location is Mountain View):
+`.env` holds no Zomato credentials — there is nowhere for them to go. The only
+secret it can carry is `ORDER_API_KEY`, which guards this API, not the account.
+The env vars worth knowing: `ANDROID_DEVICE`, `APPIUM_URL`, `ORDER_API_PORT`,
+`ORDER_API_KEY`, `ORDER_API_ALLOW_PAY`, `ORDER_LOG_FILE`, `ZOMATO_DEBUG=1` for
+step tracing.
+
+The login is not stored on this machine — it lives in the app's own data on the
+device and is carried forward by Appium's `noReset`, so it survives reboots of
+both the emulator and this machine. Wiping the AVD or
+`adb shell pm clear com.application.zomato` is the logout.
+
+### Letting it actually order
+
+Two independent locks, and **both** must be off before money can move:
 
 ```bash
-adb emu geo fix 85.1376 25.5941     # longitude latitude — here, Patna
+ORDER_API_ALLOW_PAY=true npm run api       # lock 1: the server
+# lock 2: the request itself must carry "confirm": true
 ```
+
+Without both, `POST /orders` returns a fully priced cart and orders nothing.
+Leave `ORDER_API_ALLOW_PAY` unset for development.
+
+### Shutting down
+
+```bash
+adb emu kill                               # stop the emulator
+# Ctrl-C the Appium and API terminals
+```
+
+### When it will not start
+
+| Symptom | Cause and fix |
+| --- | --- |
+| `ERR_REQUIRE_ESM` from `package-directory` on `npm run appium` | Node 18. Use Node 20+ (step 0) |
+| Home screen empty, `/restaurants` returns none | No GPS fix — re-run step 2. It is lost on every emulator boot |
+| `appium_down` (503) from the API | Appium is not running, or is on a different port than `APPIUM_URL` |
+| `app_not_installed` (409) | `npm run install-app -- <path-to.apk>` |
+| `not_signed_in` (409) | `npm run login` |
+| `instrumentation process is not running` mid-run | AVD RAM below 4GB; `scripts/start-emulator.sh` raises it, so reboot the AVD |
+| Session starts on the launcher, not Zomato | Zomato hands over to Play Services on launch; `ensureForeground()` retries, but a stuck Play prompt may need dismissing by hand once |
+
+### Requirements
+
+**Node 20+**, the Android SDK, and Appium with the uiautomator2 driver — all
+present on this machine (`~/Android/Sdk`, Appium 3.2.0, uiautomator2 6.8.2).
 
 You must supply the APK yourself — this network can't reach apkpure/apkcombo,
 and apkmirror is behind Cloudflare. Downloading it by hand in a real browser is
@@ -101,13 +275,6 @@ what worked for the Swiggy APK. The installer handles split bundles
 The AVD defaults to **`Pixel_9a`** — a non-rooted Play Store image. Appium
 needs no root, and root is a prime suspect for attestation failures, so don't
 switch to `Pixel_Rooted` without a reason.
-
-### Where the login lives
-
-Not in a file on this machine — in the app's own data on the device. Every
-Appium session uses `noReset: true`, so one OTP handshake carries forward
-indefinitely. Wiping the AVD or `adb shell pm clear com.application.zomato` is
-the logout.
 
 ## Using it
 
@@ -198,6 +365,7 @@ A quote takes roughly two minutes — it is driving a real app on a real screen.
 | `items` | yes | `["Paneer Biryani"]` or `[{"name": ..., "quantity": 2}]` |
 | `maxTotal` | yes | Rupees. Hard ceiling (`maxTotalPaise` also accepted) |
 | `recipient` | no | `{ name, phone }` — order for someone else; their contact goes on the delivery |
+| `payment` | no | `"cod"` (default) or `"zomato_money"` — the prepaid wallet, debited immediately |
 | `confirm` | no | **false by default** - prices the cart and stops |
 
 ### Dry run the whole thing
@@ -211,6 +379,27 @@ to cart, the bill, on to the checkout screen — then stops, removes the item
 and **verifies the cart is empty**. Screenshots of each step land in
 `.calibration/rehearsal-*.png`. It contains no code that could tap place-order,
 and it reports honestly if the cart could not be emptied.
+
+### Test every step at once
+
+```bash
+npm run selftest
+npm run selftest -- "Domino's Pizza" "Garlic Breadsticks" "Mithapur, Patna"
+```
+
+Same flow as `rehearse`, different question. Rehearse narrates one happy path
+and stops at the first failure — right when you are watching it. The selftest
+keeps going, gives each step a PASS/FAIL/SKIP and prints a table, which is what
+you want after a refactor. A step whose precondition failed is **SKIP, not
+PASS**: a green run that quietly skipped half the flow is worse than a red one.
+It builds a real cart, empties it, and contains no path that can place an order
+(selecting the wallet, which charges nothing, is as far as it goes).
+
+Last full run (2026-08-18): **23 passed, 0 failed, 1 skipped** — the skip being
+Zomato Money selection, which needs an account with a balance. That run also
+verified every fix ported from the Swiggy adapter (see below), including the
+first end-to-end pass through checkout: cart → bill ₹194.97 → address gate →
+"Pay on delivery" → `PaymentsOptionsActivityV5`.
 
 ### Endpoints
 
@@ -314,9 +503,16 @@ Two things learned from the Swiggy app that shape this code:
   fight over the UI and could double-order.
 - **A failed `placeOrder` is reported as "possibly placed"**, never silently
   retried — the tap may have landed before the confirmation read failed.
-- Only **cash on delivery**. RBI's additional-factor mandate means a saved card
-  needs CVV + 3DS OTP on every transaction, so unattended card payment is not
-  possible; COD and prepaid wallet balance are the only autonomous options.
+- **Cash on delivery or Zomato Money, nothing else.** RBI's additional-factor
+  mandate means a saved card needs CVV + 3DS OTP on every transaction, so
+  unattended card, netbanking and UPI payments are not possible. An unknown
+  `payment` value is rejected at the API boundary rather than downgraded to
+  cash.
+- **A wallet payment is refused unless it is provably the selected method** and
+  the balance provably covers the whole bill. Both checks happen before the pay
+  button is touched, and neither failure falls back to cash on delivery.
+- **`paid` in the response means money actually moved.** A COD order reports
+  `"paid": false` — the cash is still owed at the door.
 
 ## Things you are taking on
 
@@ -335,9 +531,78 @@ Current as of 2026-08-07, all live-diagnosed.
 | --- | --- |
 | Receiver / address flow | **Working end to end.** Receiver written and read back, address saved, confirm sheet verified, address left active, reuse working |
 | Menu item resolution | **Fixed.** `priceOf()` was missing `dish_final_price`, so cards using it resolved to no price and `bestOnScreen()` discarded them — an exact name match still returned `item_unresolvable`. Now resolves: `Margherita Pizza @10900 conf=1.00` |
-| Adding to the cart | **Open.** `openCart()` fails with "Could not open the Zomato cart", but the cart is *empty* — the ADD tap is the real failure. Verified by hand that `button_add` is a narrow strip to the RIGHT of the label and tapping it does nothing, while tapping `text_view_title` (desc="ADD") opens the customisation sheet correctly; the adapter now aims there and skips cards clipped at the screen edge, but the quote still does not complete. Next step: dump the hierarchy immediately after the ADD tap and again after `confirmCustomisation` |
+| Payment screen | **Opens.** Reached again on 2026-08-18 (bill ₹194.97, COD offered, wallet correctly reported absent). Two rehearsals on 2026-08-15 reached `PaymentsOptionsActivityV5` from the cart's "Pay now" and read the method list. Zomato Money is absent on a zero-balance account, so a wallet order is refused before anything commits; the wallet row and balance selectors are still unproven against an account that has one |
+| Adding to the cart | **Fixed and verified 2026-08-18.** The quantity is now read back from `dish_stepper` after every tap rather than counted, so "added" means the card says so. Earlier state, kept for context: `button_add` is a narrow strip to the RIGHT of the label and tapping its centre does nothing, while `text_view_title` (desc="ADD") works — items were silently never added and it surfaced later as "could not open the cart" |
+| Opening the cart | **Fixed 2026-08-18.** Was "Could not open the Zomato cart" with the cart plainly open underneath: the Zomato Gold sheet covers it on arrival. See the Gold entry above — including the wrong first fix, which BACKed out of the cart it had just opened |
+
+### Ported from the Swiggy adapter (2026-08-18) — fixed and verified live
+
+The sibling Swiggy adapter hit six defects that this code shared. All are fixed
+here, and `npm run selftest` walked the full flow afterwards: **23 passed, 0
+failed, 1 skipped**, reaching checkout for the first time (bill ₹194.97 → address
+gate → "Pay on delivery" → `PaymentsOptionsActivityV5`).
+
+Two of them are now *proven*, not merely reviewed:
+
+- the multi-component geocoder resolved "Mithapur, Patna" on the real picker;
+- the stepper read-back logged `"Garlic Breadsticks + Cheesy Dip" → 1`, which
+  settles an open question — the quantity digit **does** live inside
+  `dish_stepper`, so quantities are verified rather than assumed, and the
+  degraded tap-counting path never ran.
+
+| What was wrong | Fix |
+| --- | --- |
+| The geocoder was only ever offered `location.split(',')[0]`, so `"R.K Colony, Bazar Samiti Road, Patna"` failed even when the picker was showing "Bazar Samiti Road" | Every component is tried, most specific first; the bare city is never accepted alone. The one that matched is remembered as `matchedArea` |
+| `assertDeliveringTo` demanded that same first component as a literal substring — and it is a HARD STOP, so it refuses good orders when the app rewrites what it was given ("Bazar Samiti Road" → "…, Bazar Samiti, Rampur, …") | Matches on tokens of `matchedArea`, dropping a trailing road-type word. Every other token must still appear |
+| `expandReceiverRow` scrolled the address sheet with `scrollDown()` — whose swipe starts at 75% of screen height, inside the keyboard — while its own comment said the IME is expected to be up. Gboard glide-types such a swipe into the focused field and the form does not move | `scrollSheet()` drops the IME via `defocus()` first, refuses to swipe if it will not close, and starts at 55% |
+| Fields were verified at type time but **never re-read before Save**, so anything that corrupted them afterwards was saved to the account | A read-back of Address details + receiver name/phone immediately before tapping "Save address" |
+| `addItem` counted its own taps (`added++`) and never read the stepper, so a missed tap or a pre-existing item silently produced the wrong quantity — while `removeItem` had verified itself all along | Converges on the count read from `dish_stepper`; a tap that does not move it is an error. If the digit is unreadable it falls back to counting, and says so |
+| `cardFor(nameNode, …)` climbed up to 8 ancestors with no check that the result covered ONE dish. Every control is found by resource-id and every card repeats those ids, so a card spanning two dishes returns the neighbour's button | `cardForDish()` rejects any card containing more than one `dish_name`. The climb is unchanged — `cardFor` returns the shallowest match, so the reach was never the risk |
+| Nothing ever compared the cart against the order: `subtotalPaise` is computed from this bot's own claims, so an unordered item was invisible until the bill | The cart bar's "N items added" is checked against the order. Whether N counts units or distinct dishes is uncalibrated, so both are accepted and only a figure that is neither is refused |
+| **The Zomato Gold sheet** slides up over the cart as it opens and owns the screen. `dismissUpsell` only knew the dish-pairing sheet ("You will love pairing"), so the cart "would not open" while it was in fact rendered underneath — five later steps failed behind it | `dismissGoldSheet()` clears it before `openCart` judges whether the cart appeared, and a `SUBSCRIPTION_TRAP` regex makes its ₹1 membership button untappable by anything in this adapter |
+
+**The Gold fix was wrong the first time, and the mistake is worth keeping.**
+Detection keyed on any Gold wording — but *"Get Gold for 3 months at ₹1"* is
+also a permanent ROW INSIDE THE CART, not just the sheet. So the guard fired on
+the cart itself and pressed BACK, three times, navigating out of the screen it
+had just opened; the run reported "Could not open the Zomato cart" while a
+screenshot showed the cart sitting there with a readable ₹194.97 bill.
+
+Detection now keys on **"Add Gold to cart"** — the sheet's own CTA, which
+appears nowhere else (the cart row's button is just "ADD"). Dismissal presses
+BACK rather than hunting for a ✕: the cart carries a similar-looking ✕ on its
+"Coupon not applied" row, and tapping the wrong one is the very class of error
+being guarded against. On the passing run the dismissal never needed to fire,
+which is itself the evidence that the earlier failures were the detection and
+not the sheet.
 
 ### Gotchas worth keeping
+
+- **Appium 3 will not start on Node 18** (`ERR_REQUIRE_ESM` from
+  `package-directory`). The system `node` here is v18; run the server under
+  Node 20+ — `PATH="$HOME/.nvm/versions/node/v22.22.3/bin:$PATH" npm run appium`.
+- **`adb shell uiautomator dump` returns STALE data while Appium holds the
+  device.** UiAutomator cannot run alongside the UiAutomator2 server, so the
+  dump silently fails and `adb pull` hands back whatever was at that path from
+  a previous session — during this work it produced a hierarchy from the
+  *Swiggy* app while Zomato was on screen. `adb exec-out screencap -p` is
+  unaffected; use screenshots to diagnose a live run.
+- **The GPS fix does not always stick on the first attempt.** A selftest failed
+  `GPS is inside India — no location fix at all` on a boot where `adb emu geo
+  fix` had already returned OK; re-issuing it worked. Verify rather than assume:
+  `adb shell dumpsys location | grep "last location"` should show `gps
+  25.594100,85.137600`.
+- **Re-set the GPS fix after every emulator boot.** The AVD starts with
+  `-no-snapshot`, so a restart comes up with no location at all and Zomato
+  shows an empty home screen. `adb emu geo fix 85.1376 25.5941`. The selftest
+  checks the fix is inside India for exactly this reason.
+- **Never default an unreadable label to the string you are checking for.** The
+  COD guard read `s.text(button) || 'Pay on delivery'` and then tested it
+  against `/delivery/i` — so when Appium's element-text endpoint returned empty
+  for a button that was plainly rendering "Pay on delivery" (seen 2026-08-15),
+  the last check before an irreversible tap passed on its own default.
+  `codControl()` now reads the label three ways (element text → content-desc →
+  page source) and refuses when all three come back empty.
 
 - **Never call `hideKeyboard()` on the address sheet.** UiAutomator2 implements
   it as a BACK press, which dismisses the sheet and drops the flow back to the

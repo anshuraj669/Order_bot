@@ -51,6 +51,39 @@ export const RecipientSchema = z.object({
 
 export type Recipient = z.infer<typeof RecipientSchema>;
 
+/**
+ * The payment methods a bot can actually complete on its own.
+ *
+ * `zomato_money` is Zomato's prepaid in-app wallet ("Zomato Money"). It is the
+ * one *prepaid* option that works unattended: the balance already sits with
+ * Zomato, so spending it needs no bank, no CVV and no 3DS OTP. Everything else
+ * on the payment screen — cards, netbanking, UPI collect — requires a factor
+ * that arrives on the account owner's phone, which is why they are not offered
+ * here rather than being attempted and failing halfway through a checkout.
+ */
+export const PaymentMethodSchema = z.enum(['cod', 'zomato_money']);
+export type PaymentMethod = z.infer<typeof PaymentMethodSchema>;
+
+/** What the user sees this method called in the app. */
+export const PAYMENT_LABEL: Record<PaymentMethod, string> = {
+  cod: 'Pay on delivery',
+  zomato_money: 'Zomato Money',
+};
+
+/**
+ * Accept the loose spellings a caller is likely to send ("wallet", "Zomato
+ * Money", "zomato-money") and return the canonical method, or null if it is
+ * something this bot cannot drive.
+ */
+export function normalisePaymentMethod(raw: string): PaymentMethod | null {
+  const v = raw.trim().toLowerCase().replace(/[\s_-]+/g, '');
+  if (['cod', 'cash', 'cashondelivery', 'payondelivery'].includes(v)) return 'cod';
+  if (['zomatomoney', 'zomatocredits', 'zomatocredit', 'wallet', 'money'].includes(v)) {
+    return 'zomato_money';
+  }
+  return null;
+}
+
 export const OrderRequestSchema = z.object({
   restaurantHint: z.string().min(2).optional(),
   items: z
@@ -69,8 +102,16 @@ export const OrderRequestSchema = z.object({
    * account owner's; set it and the order goes out under this name and number.
    */
   recipient: RecipientSchema.optional(),
-  /** Only COD is viable unattended — see the README on RBI's AFA mandate. */
-  payment: z.literal('cod').default('cod'),
+  /**
+   * How to pay. Only two methods work unattended — see the README on RBI's
+   * additional-factor mandate, which makes any card or netbanking payment
+   * require a CVV and a 3DS OTP that no bot can supply.
+   *
+   *   cod           cash (or the rider's UPI) on delivery — nothing is charged now
+   *   zomato_money  the in-app prepaid wallet — charged immediately, no OTP,
+   *                 because the money is already inside Zomato
+   */
+  payment: PaymentMethodSchema.default('cod'),
 });
 
 export type OrderRequest = z.infer<typeof OrderRequestSchema>;
@@ -96,6 +137,14 @@ export interface CartSummary {
 export interface PlacedOrder {
   platformOrderId: string;
   totalPaise: number;
+  /** How it was actually paid — not merely what was requested. */
+  paymentMethod: PaymentMethod;
+  /**
+   * Wallet balance read off the payment screen immediately BEFORE paying, when
+   * the wallet was used. Kept because it is the only record of what the balance
+   * was at the moment of the charge.
+   */
+  walletBalancePaise?: number;
 }
 
 export const rupees = (paise: number) => `₹${(paise / 100).toFixed(2)}`;
@@ -105,6 +154,21 @@ export function parsePaise(text: string): number {
   const n = Number(text.replace(/[^0-9.]/g, ''));
   if (!Number.isFinite(n) || n <= 0) throw new Error(`Unparseable price: ${JSON.stringify(text)}`);
   return Math.round(n * 100);
+}
+
+/**
+ * The first rupee amount in a string, in paise, or null if there is none.
+ *
+ * Unlike `parsePaise` this tolerates zero, because "₹0" is a perfectly real
+ * wallet balance and the correct response to it is "not enough money", not an
+ * "unparseable price" crash. It also reads an amount out of a longer line
+ * ("Zomato Money · Balance ₹120"), which is how the wallet row is rendered.
+ */
+export function parseAmountPaise(text: string): number | null {
+  const m = text.match(/(?:₹|rs\.?)\s*([\d,]+(?:\.\d+)?)/i) ?? text.match(/^\s*([\d,]+(?:\.\d+)?)\s*$/);
+  if (!m) return null;
+  const n = Number(m[1]!.replace(/,/g, ''));
+  return Number.isFinite(n) && n >= 0 ? Math.round(n * 100) : null;
 }
 
 const tokens = (s: string) =>
@@ -196,6 +260,27 @@ export class RecipientUnsupportedError extends Error {
   constructor(detail: string) {
     super(`Could not set the delivery contact to the requested recipient: ${detail}`);
     this.name = 'RecipientUnsupportedError';
+  }
+}
+
+/**
+ * The requested payment method could not be used — the wallet is missing from
+ * the payment screen, holds too little, or could not be confirmed as selected.
+ *
+ * Raised BEFORE anything is committed, so nothing was ordered and nothing was
+ * charged. Deliberately never falls back to cash on delivery: someone who asked
+ * to spend wallet balance has not agreed to owe a rider cash at their door, and
+ * silently switching the method would also skip the caller's own budgeting.
+ */
+export class PaymentUnavailableError extends Error {
+  constructor(
+    readonly method: PaymentMethod,
+    detail: string,
+    /** Wallet balance in paise when that is what the problem was. */
+    readonly balancePaise?: number,
+  ) {
+    super(`Cannot pay with ${PAYMENT_LABEL[method]}: ${detail}`);
+    this.name = 'PaymentUnavailableError';
   }
 }
 
